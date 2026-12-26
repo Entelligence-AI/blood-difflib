@@ -1,0 +1,175 @@
+/// C ABI for `difflib.py`'s ctypes calls. A text is a code point array plus the end of each string.
+/// Functions that build text write the sizes they need to `need` (code points, then strings) and
+/// fill `out` and `out_ends` only when both fit, so a caller can retry with bigger buffers.
+namespace blood_difflib
+
+priv fn flags(n: u64, set: [u32]) -> Vec<bool> {
+    let v: Vec<bool> = Vec.filled(n, false)
+    for i in set { v[i.to_u64()] = true }
+    v
+}
+
+priv fn load(chars: [u32], ends: [u32]) -> Text { Text { chars: chars.to_vec(), ends: ends.to_vec() } }
+
+priv fn give(t: Text, mut out: [u32], mut out_ends: [u32], mut need: [u64]) {
+    let chars = t.chars.view_of()
+    let ends = t.ends.view_of()
+    need[0] = chars.len
+    need[1] = ends.len
+    if chars.len > out.len || ends.len > out_ends.len { return }
+    for i in 0..chars.len { out[i] = chars[i] }
+    for i in 0..ends.len { out_ends[i] = ends[i] }
+}
+
+priv fn matcher(b: [u32], n: u32, junk: [u32], autojunk: u32) -> Matcher {
+    let m = Matcher.new(flags(n.to_u64(), junk))
+    m.set_b(b, autojunk != 0u32)
+    m
+}
+
+/// `(a, b, size)` triples; `out` needs `3 * min(len(a), len(b))` values.
+@export("bdl_matching_blocks")
+pub fn bdl_matching_blocks(a: [u32], b: [u32], n: u32, junk: [u32], autojunk: u32, mut out: [u32]) -> u64 {
+    let m = matcher(b, n, junk, autojunk)
+    let blocks = m.matching_blocks(a)
+    for i in 0..blocks.len() {
+        out[3 * i] = blocks[i].a.to_u32()
+        out[3 * i + 1] = blocks[i].b.to_u32()
+        out[3 * i + 2] = blocks[i].size.to_u32()
+    }
+    blocks.len()
+}
+
+/// `range` is alo, ahi, blo, bhi; `out` gets a, b, size.
+@export("bdl_find_longest_match")
+pub fn bdl_find_longest_match(a: [u32], b: [u32], n: u32, junk: [u32], autojunk: u32, range: [u32], mut out: [u32]) {
+    let m = matcher(b, n, junk, autojunk)
+    let x = m.find_longest_match(a, range[0].to_u64(), range[1].to_u64(), range[2].to_u64(), range[3].to_u64())
+    out[0] = x.a.to_u32()
+    out[1] = x.b.to_u32()
+    out[2] = x.size.to_u32()
+}
+
+/// Sets `out[id]` to 1 for each id `autojunk` dropped as too common.
+@export("bdl_popular")
+pub fn bdl_popular(b: [u32], n: u32, junk: [u32], mut out: [u32]) {
+    let m = matcher(b, n, junk, 1u32)
+    for i in 0..n { out[i.to_u64()] = if m.is_popular(i) { 1u32 } else { 0u32 } }
+}
+
+priv fn put_ops(ops: Vec<Op>, mut out: [u32]) -> u64 {
+    for i in 0..ops.len() {
+        let op = ops[i]
+        out[5 * i] = match op.tag { .Replace => 0u32, .Delete => 1u32, .Insert => 2u32, .Equal => 3u32 }
+        out[5 * i + 1] = op.a1.to_u32()
+        out[5 * i + 2] = op.a2.to_u32()
+        out[5 * i + 3] = op.b1.to_u32()
+        out[5 * i + 4] = op.b2.to_u32()
+    }
+    ops.len()
+}
+
+/// `(tag, a1, a2, b1, b2)` rows; `out` needs `5 * (2 * min(len(a), len(b)) + 1)` values.
+@export("bdl_opcodes")
+pub fn bdl_opcodes(a: [u32], b: [u32], n: u32, junk: [u32], autojunk: u32, mut out: [u32]) -> u64 {
+    let m = matcher(b, n, junk, autojunk)
+    put_ops(m.opcodes(a), mut out)
+}
+
+/// As `bdl_opcodes`, grouped with `context` elements around changes. `out` needs twice the rows;
+/// `ends` gets each group's end row, and `need[0]` the number of groups.
+@export("bdl_grouped_opcodes")
+pub fn bdl_grouped_opcodes(a: [u32], b: [u32], n: u32, junk: [u32], autojunk: u32, context: u32, mut out: [u32], mut ends: [u32], mut need: [u64]) -> u64 {
+    let m = matcher(b, n, junk, autojunk)
+    let g = grouped(m.opcodes(a), context.to_u64())
+    for i in 0..g.ends.len() { ends[i] = g.ends[i].to_u32() }
+    need[0] = g.ends.len()
+    put_ops(g.ops, mut out)
+}
+
+/// Matched elements, or with `quick` the order-free upper bound.
+@export("bdl_matched")
+pub fn bdl_matched(a: [u32], b: [u32], n: u32, junk: [u32], autojunk: u32, quick: u32) -> u64 {
+    let m = matcher(b, n, junk, autojunk)
+    if quick != 0u32 { m.quick_matched(a) } else { m.matched(a) }
+}
+
+/// Positions of the best matches, best first; `out` needs `min(limit, count)` values.
+@export("bdl_close_matches")
+pub fn bdl_close_matches(word: [u32], chars: [u32], ends: [u32], limit: u64, cutoff: f64, mut out: [u32]) -> u64 {
+    let best = close_matches(word, load(chars, ends), limit, cutoff)
+    for i in 0..best.len() { out[i] = best[i].to_u32() }
+    best.len()
+}
+
+/// `style` 0 is a unified diff, 1 a context diff.
+@export("bdl_diff")
+pub fn bdl_diff(ac: [u32], ae: [u32], bc: [u32], be: [u32], hc: [u32], he: [u32], context: u32, style: u32, mut out: [u32], mut out_ends: [u32], mut need: [u64]) {
+    let a = load(ac, ae)
+    let b = load(bc, be)
+    let h = load(hc, he)
+    let t = if style == 0u32 { unified_diff(a, b, h, context.to_u64()) } else { context_diff(a, b, h, context.to_u64()) }
+    give(t, mut out, mut out_ends, mut need)
+}
+
+/// `line_junk` lists junk line positions in `b`; `char_junk` lists junk code points.
+@export("bdl_ndiff")
+pub fn bdl_ndiff(ac: [u32], ae: [u32], bc: [u32], be: [u32], line_junk: [u32], char_junk: [u32], mut out: [u32], mut out_ends: [u32], mut need: [u64]) {
+    let t = ndiff(load(ac, ae), load(bc, be), flags(be.len, line_junk).view_of(), char_junk)
+    give(t, mut out, mut out_ends, mut need)
+}
+
+@export("bdl_restore")
+pub fn bdl_restore(dc: [u32], de: [u32], second: u32, mut out: [u32], mut out_ends: [u32], mut need: [u64]) {
+    give(restore(load(dc, de), second != 0u32), mut out, mut out_ends, mut need)
+}
+
+/// `context` below 0 keeps every row. `nums` gets each side's line number, two per row, and
+/// `changed` one flag per row.
+@export("bdl_side_by_side")
+pub fn bdl_side_by_side(ac: [u32], ae: [u32], bc: [u32], be: [u32], line_junk: [u32], char_junk: [u32], context: i64, mut nums: [u32], mut changed: [u32], mut out: [u32], mut out_ends: [u32], mut need: [u64]) {
+    let r = rows_of(load(ac, ae), load(bc, be), line_junk, char_junk, context)
+    give(r.text, mut out, mut out_ends, mut need)
+    if r.text.count() > nums.len || r.changed.len() > changed.len { return }
+    for i in 0..r.nums.len() { nums[i] = r.nums[i] }
+    for i in 0..r.changed.len() { changed[i] = if r.changed[i] { 1u32 } else { 0u32 } }
+}
+
+priv fn rows_of(a: Text, b: Text, line_junk: [u32], char_junk: [u32], context: i64) -> Rows {
+    let delta = ndiff(a, b, flags(b.count(), line_junk).view_of(), char_junk)
+    side_by_side(delta, if context < 0i64 { .None } else { .Some(context.to_u64()) })
+}
+
+@export("bdl_expand_tabs")
+pub fn bdl_expand_tabs(c: [u32], e: [u32], tab_size: u32, mut out: [u32], mut out_ends: [u32], mut need: [u64]) {
+    give(expand_tabs(load(c, e), tab_size.to_u64()), mut out, mut out_ends, mut need)
+}
+
+/// `options` is context rows (all when `keep_all`), keep_all, wrap width (0 for none), serial.
+/// `titles` holds the two column titles. The lines must have had their tabs expanded.
+@export("bdl_html_table")
+pub fn bdl_html_table(ac: [u32], ae: [u32], bc: [u32], be: [u32], line_junk: [u32], char_junk: [u32], tc: [u32], te: [u32], options: [u32], mut out: [u32], mut out_ends: [u32], mut need: [u64]) {
+    let all = options[1] != 0u32
+    let r = rows_of(load(ac, ae), load(bc, be), line_junk, char_junk, if all { -1i64 } else { options[0].to_i64() })
+    if options[2] > 0u32 { r = wrap_rows(r, options[2].to_u64()) }
+    let titles = load(tc, te)
+    let opt = TableOptions { from_title: titles.line(0).to_vec(), to_title: titles.line(1).to_vec(), context: !all, lines: options[0].to_u64(), serial: options[3].to_u64() }
+    give(html_table(r, opt), mut out, mut out_ends, mut need)
+}
+
+@export("bdl_html_page")
+pub fn bdl_html_page(table: [u32], charset: [u32], mut out: [u32], mut out_ends: [u32], mut need: [u64]) {
+    give(html_page(table, charset), mut out, mut out_ends, mut need)
+}
+
+@export("bdl_is_line_junk")
+pub fn bdl_is_line_junk(line: [u32]) -> u32 { if is_line_junk(line) { 1u32 } else { 0u32 } }
+
+/// A line range as a unified (`style` 0) or context (1) hunk header writes it.
+@export("bdl_format_range")
+pub fn bdl_format_range(from: u32, to: u32, style: u32, mut out: [u32], mut out_ends: [u32], mut need: [u64]) {
+    let t = Text.new()
+    if style == 0u32 { unified_range(mut t, from.to_u64(), to.to_u64()) } else { context_range(mut t, from.to_u64(), to.to_u64()) }
+    t.end()
+    give(t, mut out, mut out_ends, mut need)
+}

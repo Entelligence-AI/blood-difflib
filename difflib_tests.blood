@@ -1,0 +1,49 @@
+namespace blood_difflib
+
+priv fn sample_a() -> Text { Text.from_strs(["one\n", "two\n", "three\n"]) }
+
+priv fn sample_b() -> Text { Text.from_strs(["ore\n", "tree\n", "emu\n"]) }
+
+test "matching blocks from the Python docs" {
+    let al = Alphabet.new()
+    let a = al.ids([97u32, 98u32, 120u32, 99u32, 100u32])
+    let b = al.ids([97u32, 98u32, 99u32, 100u32])
+    let m = Matcher.new(Vec.filled(al.n, false))
+    m.set_b(b.view_of(), true)
+    let x = m.matching_blocks(a.view_of())
+    assert x.len() == 2
+    assert x[0] == Match { a: 0, b: 0, size: 2 }
+    assert x[1] == Match { a: 3, b: 2, size: 2 }
+    let ops = m.opcodes(a.view_of())
+    assert ops[1] == Op { tag: .Delete, a1: 2, a2: 3, b1: 2, b2: 2 }
+}
+
+test "close matches from the Python docs" {
+    let words = Text.from_strs(["ape", "apple", "peach", "puppy"])
+    let word = Text.from_strs(["appel"])
+    let best = close_matches(word.line(0), words, 3, 0.6f64)
+    assert best.len() == 2
+    assert best[0] == 1
+    assert best[1] == 0
+}
+
+test "unified diff" {
+    let d = unified_diff(sample_a(), sample_b(), header(FileNames { from: "x", to: "y" }), 3).to_strs()
+    assert d[0] == "--- x\n"
+    assert d[2] == "@@ -1,3 +1,3 @@\n"
+    assert d[3] == "-one\n"
+    assert unified_diff(sample_a(), sample_a(), header(FileNames { from: "x", to: "y" }), 3).count() == 0
+}
+
+test "ndiff from the Python docs, and restore" {
+    let none: Vec<bool> = [false, false, false]
+    let d = ndiff(sample_a(), sample_b(), none.view_of(), [32u32, 9u32])
+    let s = d.to_strs()
+    assert s.len() == 9
+    assert s[0] == "- one\n"
+    assert s[1] == "?  ^\n"
+    assert s[4] == "- two\n"
+    assert s[7] == "+ tree\n"
+    assert restore(d, false).to_strs()[2] == "three\n"
+    assert restore(d, true).to_strs()[2] == "emu\n"
+}

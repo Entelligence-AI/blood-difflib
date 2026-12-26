@@ -1,0 +1,47 @@
+namespace blood_difflib
+
+@derive(Copy)
+priv struct Scored { score: f64, at: u64 }
+
+/// True when `x` sorts before `y`: higher score, then the greater string, then the earlier one.
+priv fn ranks_before(options: Text, x: Scored, y: Scored) -> bool {
+    if x.score != y.score { return x.score > y.score }
+    let a = options.line(x.at)
+    let b = options.line(y.at)
+    for i in 0..std.num.min(a.len, b.len) { if a[i] != b[i] { return a[i] > b[i] } }
+    if a.len != b.len { return a.len > b.len }
+    x.at < y.at
+}
+
+/// Positions in `options` of the best `n` matches for `word` scoring at least `cutoff`, best first.
+pub fn close_matches(word: [u32], options: Text, n: u64, cutoff: f64) -> Vec<u64> {
+    let al = Alphabet.new()
+    let wid = al.ids(word)
+    let chars = al.ids(options.chars.view_of())
+    let m = Matcher.new(Vec.filled(al.n, false))
+    m.set_b(wid.view_of(), true)
+    let best: Vec<Scored> = []
+    let from: u64 = 0
+    for k in 0..options.count() {
+        let to = options.ends[k].to_u64()
+        if m.ratio_past(chars.view_of()[from..to], cutoff, false) is .Some(score) {
+            let x = Scored { score, at: k }
+            let p = best.len()
+            while p > 0 && ranks_before(options, x, best[p - 1]) { p -= 1 }
+            if p < n {
+                best.push(x)
+                let q = best.len() - 1
+                while q > p {
+                    best[q] = best[q - 1]
+                    q -= 1
+                }
+                best[p] = x
+                if best.len() > n { best.truncate(n) }
+            }
+        }
+        from = to
+    }
+    let out: Vec<u64> = []
+    for x in best { out.push(x.at) }
+    out
+}

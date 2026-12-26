@@ -1,0 +1,142 @@
+namespace blood_difflib
+
+/// Work left for `ndiff`: compare a range, or print the lines `a[alo]` and `b[blo]` as a pair.
+@derive(Copy)
+priv struct Work { alo: u64, ahi: u64, blo: u64, bhi: u64, pair: bool }
+
+/// True for a line that is blank or holds a single `#` (`IS_LINE_JUNK`).
+pub fn is_line_junk(s: [u32]) -> bool {
+    let hashes: u64 = 0
+    for c in s {
+        if c == 35u32 { hashes += 1 } else { if !is_space(c) { return false } }
+    }
+    hashes < 2
+}
+
+/// The `? ` line under a changed line: tags, with the line's own whitespace where nothing changed.
+priv fn hint(mut out: Text, line: [u32], tags: Vec<u32>) {
+    let marks: Vec<u32> = []
+    for i in 0..std.num.min(line.len, tags.len()) {
+        marks.push(if tags[i] == 32u32 && is_space(line[i]) { line[i] } else { tags[i] })
+    }
+    let n = trimmed_len(marks.view_of())
+    if n == 0 { return }
+    out.add_ascii("? ")
+    out.add(marks.view_of()[0..n])
+    out.add_ascii("\n")
+    out.end()
+}
+
+priv fn repeat(mut v: Vec<u32>, c: u32, n: u64) { for _i in 0..n { v.push(c) } }
+
+/// `ndiff`: every line of both texts, marked `- `, `+ `, `  ` or `? `. `line_junk` has one flag per
+/// line of `b`; `char_junk` lists junk code points (Python's default is space and tab).
+pub fn ndiff(a: Text, b: Text, line_junk: [bool], char_junk: [u32]) -> Text {
+    let out = Text.new()
+    let ids = intern_lines(a, b)
+    let junk: Vec<bool> = Vec.filled(ids.n, false)
+    for j in 0..b.count() { if line_junk[j] { junk[ids.b[j].to_u64()] = true } }
+    let lines = Matcher.new(move junk)
+    lines.set_b(ids.b.view_of(), true)
+    let al = Alphabet.new()
+    let ca = Text { chars: al.ids(a.chars.view_of()), ends: a.ends.clone() }
+    let cb = Text { chars: al.ids(b.chars.view_of()), ends: b.ends.clone() }
+    let bad = al.ids(char_junk)
+    let cjunk: Vec<bool> = Vec.filled(al.n, false)
+    for c in bad { cjunk[c.to_u64()] = true }
+    let m = Matcher.new(move cjunk)
+    let stack: Vec<Work> = []
+    for op in lines.opcodes(ids.a.view_of()) {
+        if op.tag == Tag.Equal {
+            prefixed(mut out, "  ", a, op.a1, op.a2)
+            continue
+        }
+        stack.push(Work { alo: op.a1, ahi: op.a2, blo: op.b1, bhi: op.b2, pair: false })
+        while stack.len() > 0 {
+            let w = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            if w.pair {
+                if ids.a[w.alo] == ids.b[w.blo] {
+                    prefixed(mut out, "  ", a, w.alo, w.alo + 1)
+                } else {
+                    changed_pair(mut out, mut m, a.line(w.alo), b.line(w.blo), ca.line(w.alo), cb.line(w.blo))
+                }
+                continue
+            }
+            if w.alo == w.ahi || w.blo == w.bhi {
+                prefixed(mut out, "- ", a, w.alo, w.ahi)
+                prefixed(mut out, "+ ", b, w.blo, w.bhi)
+                continue
+            }
+            if closest_pair(mut m, ids, ca, cb, w) is .Some(p) {
+                stack.push(Work { alo: p.a + 1, ahi: w.ahi, blo: p.b + 1, bhi: w.bhi, pair: false })
+                stack.push(Work { alo: p.a, ahi: p.a, blo: p.b, bhi: p.b, pair: true })
+                stack.push(Work { alo: w.alo, ahi: p.a, blo: w.blo, bhi: p.b, pair: false })
+            } else {
+                // Nothing similar: print the shorter side first.
+                if w.bhi - w.blo < w.ahi - w.alo {
+                    prefixed(mut out, "+ ", b, w.blo, w.bhi)
+                    prefixed(mut out, "- ", a, w.alo, w.ahi)
+                } else {
+                    prefixed(mut out, "- ", a, w.alo, w.ahi)
+                    prefixed(mut out, "+ ", b, w.blo, w.bhi)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The most similar unequal pair scoring at least 0.75, else the first equal pair.
+priv fn closest_pair(mut m: Matcher, ids: Ids, ca: Text, cb: Text, w: Work) -> Option<Match> {
+    let best: f64 = 0.74
+    let at: Option<Match> = .None
+    let equal: Option<Match> = .None
+    for j in w.blo..w.bhi {
+        m.set_b(cb.line(j), true)
+        for i in w.alo..w.ahi {
+            if ids.a[i] == ids.b[j] {
+                if equal is .None { equal = .Some(Match { a: i, b: j, size: 1 }) }
+                continue
+            }
+            if m.ratio_past(ca.line(i), best, true) is .Some(r) {
+                best = r
+                at = .Some(Match { a: i, b: j, size: 1 })
+            }
+        }
+    }
+    if best < 0.75f64 { equal } else { at }
+}
+
+priv fn changed_pair(mut out: Text, mut m: Matcher, a: [u32], b: [u32], ca: [u32], cb: [u32]) {
+    let atags: Vec<u32> = []
+    let btags: Vec<u32> = []
+    m.set_b(cb, true)
+    for op in m.opcodes(ca) {
+        let marks: (u32, u32) = match op.tag {
+            .Equal => (32u32, 32u32)
+            .Replace => (94u32, 94u32)
+            .Delete => (45u32, 45u32)
+            .Insert => (43u32, 43u32)
+        }
+        repeat(mut atags, marks.0, op.a2 - op.a1)
+        repeat(mut btags, marks.1, op.b2 - op.b1)
+    }
+    out.add_ascii("- ")
+    out.push(a)
+    hint(mut out, a, atags)
+    out.add_ascii("+ ")
+    out.push(b)
+    hint(mut out, b, btags)
+}
+
+/// One of the two texts an `ndiff` delta was made from: the second when `second`, else the first.
+pub fn restore(delta: Text, second: bool) -> Text {
+    let out = Text.new()
+    let mark: u32 = if second { 43u32 } else { 45u32 }
+    for i in 0..delta.count() {
+        let s = delta.line(i)
+        if s.len >= 2 && s[1] == 32u32 && (s[0] == 32u32 || s[0] == mark) { out.push(s[2..s.len]) }
+    }
+    out
+}
