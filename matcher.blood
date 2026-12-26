@@ -1,0 +1,277 @@
+/// Python's `difflib.SequenceMatcher` over sequences of small integer ids: two elements are equal
+/// exactly when their ids are. Ported from CPython 3.13 Lib/difflib.py; tie-breaking is identical.
+namespace blood_difflib
+
+@derive(Copy, Eq, Show)
+pub struct Match { a: u64, b: u64, size: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Tag { Replace, Delete, Insert, Equal }
+
+/// Turn `a[a1..a2]` into `b[b1..b2]`.
+@derive(Copy, Eq, Show)
+pub struct Op { tag: Tag, a1: u64, a2: u64, b1: u64, b2: u64 }
+
+/// Groups of nearby changes: group `k` is `ops[ends[k-1]..ends[k]]`.
+pub struct Groups { ops: Vec<Op>, ends: Vec<u64> }
+
+/// A range still to search or, when `found`, a block. One stack holds both, so blocks come out in
+/// order without the final sort.
+@derive(Copy)
+priv struct Task { alo: u64, ahi: u64, blo: u64, bhi: u64, found: bool }
+
+/// Where each id occurs in `b`: `pos[start[id]..stop[id]]`, ascending. Junk and popular ids have an
+/// empty range, as `difflib` deletes them from `b2j`. `total` counts every occurrence.
+priv struct Index { start: Vec<u32>, stop: Vec<u32>, total: Vec<u32>, pos: Vec<u32>, junk: Vec<bool> }
+
+/// Compares one `b` against any number of `a`s, reusing its storage. Ids must be below the length
+/// of the junk table given to `new`.
+pub struct Matcher {
+    priv b: Vec<u32>
+    priv ix: Index
+    priv prev: Vec<u32>
+    priv cur: Vec<u32>
+    priv used: Vec<u32>
+}
+
+pub fn Matcher.new(move junk: Vec<bool>) -> Matcher {
+    let n = junk.len()
+    let ix = Index { start: Vec.filled(n, 0u32), stop: Vec.filled(n, 0u32), total: Vec.filled(n, 0u32), pos: [], junk }
+    Matcher { b: [], ix, prev: [0u32], cur: [0u32], used: Vec.filled(n, 0u32) }
+}
+
+/// Set the second sequence and index it, in time linear in the old and new sequences.
+pub fn Matcher.set_b(mut m: Matcher, b: [u32], autojunk: bool) {
+    for id in m.b {
+        m.ix.start[id.to_u64()] = 0u32
+        m.ix.stop[id.to_u64()] = 0u32
+        m.ix.total[id.to_u64()] = 0u32
+    }
+    m.b.clear()
+    m.ix.pos.clear()
+    for id in b {
+        m.b.push(id)
+        m.ix.pos.push(0u32)
+        m.ix.total[id.to_u64()] += 1u32
+    }
+    while m.prev.len() <= b.len {
+        m.prev.push(0u32)
+        m.cur.push(0u32)
+    }
+    let next: u32 = 0
+    for j in 0..b.len {
+        let id = b[j].to_u64()
+        if m.ix.stop[id] == 0u32 {
+            m.ix.start[id] = next
+            m.ix.stop[id] = next
+            next += m.ix.total[id]
+        }
+        m.ix.pos[m.ix.stop[id].to_u64()] = j.to_u32()
+        m.ix.stop[id] += 1u32
+    }
+    let limit = b.len / 100 + 1
+    let purge = autojunk && b.len >= 200
+    for raw in b {
+        let id = raw.to_u64()
+        if m.ix.junk[id] || purge && m.ix.total[id].to_u64() > limit { m.ix.stop[id] = m.ix.start[id] }
+    }
+}
+
+/// True when `autojunk` dropped this id for being too common in `b`.
+pub fn Matcher.is_popular(m: Matcher, id: u32) -> bool {
+    let i = id.to_u64()
+    !m.ix.junk[i] && m.ix.total[i] > 0u32 && m.ix.stop[i] == m.ix.start[i]
+}
+
+/// First index in `pos[lo..hi]` whose value is at least `x`.
+priv fn lower_bound(pos: [u32], lo: u64, hi: u64, x: u64) -> u64 {
+    let l = lo
+    let h = hi
+    while l < h {
+        let mid = l + (h - l) / 2
+        if pos[mid].to_u64() < x { l = mid + 1 } else { h = mid }
+    }
+    l
+}
+
+/// `prev` and `cur` hold run lengths at `j + 1` and are all zero on entry and exit.
+priv fn find_longest(a: [u32], b: [u32], ix: Index, mut prev: Vec<u32>, mut cur: Vec<u32>, t: Task) -> Match {
+    let start: [u32] = ix.start.view_of()
+    let stop: [u32] = ix.stop.view_of()
+    let pos: [u32] = ix.pos.view_of()
+    let junk: [bool] = ix.junk.view_of()
+    let i0 = t.alo
+    let j0 = t.blo
+    let best: u32 = 0
+    let plo: u64 = 0
+    let phi: u64 = 0
+    for i in t.alo..t.ahi {
+        let id = a[i].to_u64()
+        let hi = stop[id].to_u64()
+        let lo = start[id].to_u64()
+        if t.blo > 0 { lo = lower_bound(pos, lo, hi, t.blo) }
+        let p = lo
+        while p < hi {
+            let j = pos[p].to_u64()
+            if j >= t.bhi { break }
+            let k = prev[j] + 1u32
+            cur[j + 1] = k
+            if k > best {
+                best = k
+                i0 = i + 1 - k.to_u64()
+                j0 = j + 1 - k.to_u64()
+            }
+            p += 1
+        }
+        for q in plo..phi { prev[pos[q].to_u64() + 1] = 0u32 }
+        std.mem.swap(mut prev, mut cur)
+        plo = lo
+        phi = p
+    }
+    for q in plo..phi { prev[pos[q].to_u64() + 1] = 0u32 }
+    let i1 = i0 + best.to_u64()
+    let j1 = j0 + best.to_u64()
+    // Extend over popular elements first, then over junk next to the match.
+    let want = false
+    loop {
+        while i0 > t.alo && j0 > t.blo && junk[b[j0 - 1].to_u64()] == want && a[i0 - 1] == b[j0 - 1] {
+            i0 -= 1
+            j0 -= 1
+        }
+        while i1 < t.ahi && j1 < t.bhi && junk[b[j1].to_u64()] == want && a[i1] == b[j1] {
+            i1 += 1
+            j1 += 1
+        }
+        if want { break }
+        want = true
+    }
+    Match { a: i0, b: j0, size: i1 - i0 }
+}
+
+/// Longest block in `a[alo..ahi]` and `b[blo..bhi]`: the earliest in `a`, then the earliest in `b`.
+pub fn Matcher.find_longest_match(mut m: Matcher, a: [u32], alo: u64, ahi: u64, blo: u64, bhi: u64) -> Match {
+    find_longest(a, m.b.view_of(), m.ix, mut m.prev, mut m.cur, Task { alo, ahi, blo, bhi, found: false })
+}
+
+/// Matching blocks in order, adjacent ones joined. Leaves out Python's `(len(a), len(b), 0)` end mark.
+pub fn Matcher.matching_blocks(mut m: Matcher, a: [u32]) -> Vec<Match> {
+    let out: Vec<Match> = []
+    let stack: Vec<Task> = [Task { alo: 0, ahi: a.len, blo: 0, bhi: m.b.len(), found: false }]
+    let run = Match { a: 0, b: 0, size: 0 }
+    while stack.len() > 0 {
+        let t = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if t.found {
+            let size = t.ahi - t.alo
+            if run.a + run.size == t.alo && run.b + run.size == t.blo {
+                run.size += size
+            } else {
+                if run.size > 0 { out.push(run) }
+                run = Match { a: t.alo, b: t.blo, size }
+            }
+            continue
+        }
+        let x = find_longest(a, m.b.view_of(), m.ix, mut m.prev, mut m.cur, t)
+        if x.size == 0 { continue }
+        let ae = x.a + x.size
+        let be = x.b + x.size
+        if ae < t.ahi && be < t.bhi { stack.push(Task { alo: ae, ahi: t.ahi, blo: be, bhi: t.bhi, found: false }) }
+        stack.push(Task { alo: x.a, ahi: ae, blo: x.b, bhi: be, found: true })
+        if t.alo < x.a && t.blo < x.b { stack.push(Task { alo: t.alo, ahi: x.a, blo: t.blo, bhi: x.b, found: false }) }
+    }
+    if run.size > 0 { out.push(run) }
+    out
+}
+
+/// Edit steps that turn `a` into `b`, covering both in order.
+pub fn Matcher.opcodes(mut m: Matcher, a: [u32]) -> Vec<Op> {
+    let blocks = m.matching_blocks(a)
+    blocks.push(Match { a: a.len, b: m.b.len(), size: 0 })
+    let out: Vec<Op> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    for x in blocks {
+        if i < x.a || j < x.b {
+            let tag: Tag = if i == x.a { .Insert } else { if j == x.b { .Delete } else { .Replace } }
+            out.push(Op { tag, a1: i, a2: x.a, b1: j, b2: x.b })
+        }
+        i = x.a + x.size
+        j = x.b + x.size
+        if x.size > 0 { out.push(Op { tag: .Equal, a1: x.a, a2: i, b1: x.b, b2: j }) }
+    }
+    out
+}
+
+/// Changes with up to `n` elements of context, split where more than `2n` equal elements separate them.
+pub fn grouped(move ops: Vec<Op>, n: u64) -> Groups {
+    let g = Groups { ops: [], ends: [] }
+    let last = ops.len()
+    let from: u64 = 0
+    for k in 0..last {
+        let op = ops[k]
+        if op.tag == Tag.Equal {
+            let len = op.a2 - op.a1
+            if k == 0 && len > n {
+                op.a1 = op.a2 - n
+                op.b1 = op.b2 - n
+            }
+            if k + 1 == last && op.a2 - op.a1 > n {
+                op.a2 = op.a1 + n
+                op.b2 = op.b1 + n
+            }
+            if op.a2 - op.a1 > 2 * n {
+                g.ops.push(Op { tag: .Equal, a1: op.a1, a2: op.a1 + n, b1: op.b1, b2: op.b1 + n })
+                g.ends.push(g.ops.len())
+                from = g.ops.len()
+                op.a1 = op.a2 - n
+                op.b1 = op.b2 - n
+            }
+        }
+        g.ops.push(op)
+    }
+    if g.ops.len() == from + 1 && g.ops[from].tag == Tag.Equal {
+        g.ops.truncate(from)
+    } else {
+        if g.ops.len() > from { g.ends.push(g.ops.len()) }
+    }
+    g
+}
+
+/// `2 * matches / length`, or 1 for two empty sequences.
+pub fn ratio_of(matches: u64, length: u64) -> f64 {
+    if length == 0 { 1.0f64 } else { 2.0f64 * matches.to_f64() / length.to_f64() }
+}
+
+/// Number of matched elements: `ratio()` is `ratio_of(matched, len(a) + len(b))`.
+pub fn Matcher.matched(mut m: Matcher, a: [u32]) -> u64 {
+    let total: u64 = 0
+    for x in m.matching_blocks(a) { total += x.size }
+    total
+}
+
+/// Matches when order is ignored, an upper bound on `matched` (`quick_ratio`).
+pub fn Matcher.quick_matched(mut m: Matcher, a: [u32]) -> u64 {
+    let n: u64 = 0
+    for raw in a {
+        let id = raw.to_u64()
+        if m.used[id] < m.ix.total[id] {
+            m.used[id] += 1u32
+            n += 1
+        }
+    }
+    for raw in a { m.used[raw.to_u64()] = 0u32 }
+    n
+}
+
+/// `ratio()` of `a` if it passes `least` (above it when `strict`, else at least it), trying the
+/// cheap upper bounds first.
+pub fn Matcher.ratio_past(mut m: Matcher, a: [u32], least: f64, strict: bool) -> Option<f64> {
+    let len = a.len + m.b.len()
+    let r = ratio_of(std.num.min(a.len, m.b.len()), len)
+    if r < least || strict && r <= least { return .None }
+    r = ratio_of(m.quick_matched(a), len)
+    if r < least || strict && r <= least { return .None }
+    r = ratio_of(m.matched(a), len)
+    if r < least || strict && r <= least { return .None }
+    .Some(r)
+}

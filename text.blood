@@ -1,0 +1,142 @@
+/// Lists of strings held as Unicode code points, the unit `difflib` counts in. Lone surrogates are
+/// allowed, as they are in Python.
+namespace blood_difflib
+
+/// String `i` is `chars[ends[i-1]..ends[i]]`.
+pub struct Text { chars: Vec<u32>, ends: Vec<u32> }
+
+pub fn Text.new() -> Text { Text { chars: [], ends: [] } }
+
+pub fn Text.count(t: Text) -> u64 { t.ends.len() }
+
+pub fn Text.line(t: Text, i: u64) -> [u32] {
+    let from: u64 = if i == 0 { 0 } else { t.ends[i - 1].to_u64() }
+    t.chars.view_of()[from..t.ends[i].to_u64()]
+}
+
+/// Append to the string being built; `end` completes it.
+pub fn Text.add(mut t: Text, s: [u32]) { for c in s { t.chars.push(c) } }
+
+pub fn Text.add_char(mut t: Text, c: u32) { t.chars.push(c) }
+
+/// Append ASCII text.
+pub fn Text.add_ascii(mut t: Text, s: str) {
+    let bytes: [u8] = s
+    for c in bytes { t.chars.push(c.to_u32()) }
+}
+
+pub fn Text.add_u64(mut t: Text, n: u64) { t.add_ascii("$n") }
+
+pub fn Text.end(mut t: Text) { t.ends.push(t.chars.len().to_u32()) }
+
+pub fn Text.push(mut t: Text, s: [u32]) {
+    t.add(s)
+    t.end()
+}
+
+pub fn same(a: [u32], b: [u32]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i] != b[i] { return false } }
+    true
+}
+
+/// `str.isspace()` for one code point.
+pub fn is_space(c: u32) -> bool {
+    if c < 128u32 { return c == 32u32 || c >= 9u32 && c <= 13u32 || c >= 28u32 && c <= 31u32 }
+    c == 0x85u32 || c == 0xA0u32 || c == 0x1680u32 || c >= 0x2000u32 && c <= 0x200Au32 || c == 0x2028u32 || c == 0x2029u32 || c == 0x202Fu32 || c == 0x205Fu32 || c == 0x3000u32
+}
+
+/// Length of `s` without trailing whitespace.
+pub fn trimmed_len(s: [u32]) -> u64 {
+    let n = s.len
+    while n > 0 && is_space(s[n - 1]) { n -= 1 }
+    n
+}
+
+/// Dense ids for two sequences; every id is below `n`.
+pub struct Ids { a: Vec<u32>, b: Vec<u32>, n: u64 }
+
+@overflow(wrap)
+priv fn hash(s: [u32]) -> u64 {
+    let h: u64 = 0x9E3779B97F4A7C15
+    for c in s {
+        h = (h ^ c.to_u64()) * 0xD6E8FEB86659FD93
+        h = h ^ (h >> 32)
+    }
+    h
+}
+
+/// Give equal strings of `a` and `b` equal ids.
+pub fn intern_lines(a: Text, b: Text) -> Ids {
+    let na = a.count()
+    let all = na + b.count()
+    let size: u64 = 16
+    while size < 2 * all { size *= 2 }
+    let slot_line: Vec<u32> = Vec.filled(size, 0u32)
+    let slot_id: Vec<u32> = Vec.filled(size, 0u32)
+    let out = Ids { a: [], b: [], n: 0 }
+    for i in 0..all {
+        let s: [u32] = if i < na { a.line(i) } else { b.line(i - na) }
+        let h = hash(s) & (size - 1)
+        while slot_line[h] != 0u32 {
+            let k = slot_line[h].to_u64() - 1
+            let other: [u32] = if k < na { a.line(k) } else { b.line(k - na) }
+            if same(s, other) { break }
+            h = (h + 1) & (size - 1)
+        }
+        if slot_line[h] == 0u32 {
+            slot_line[h] = i.to_u32() + 1u32
+            slot_id[h] = out.n.to_u32()
+            out.n += 1
+        }
+        if i < na { out.a.push(slot_id[h]) } else { out.b.push(slot_id[h]) }
+    }
+    out
+}
+
+/// Dense ids for code points, so a character index stays as small as the alphabet in use.
+pub struct Alphabet { priv table: Vec<u32>, n: u64 }
+
+pub fn Alphabet.new() -> Alphabet { Alphabet { table: Vec.filled(128, 0u32), n: 0 } }
+
+pub fn Alphabet.id(mut al: Alphabet, c: u32) -> u32 {
+    let i = c.to_u64()
+    assert i < 0x110000
+    if i >= al.table.len() {
+        let grown: Vec<u32> = Vec.filled(std.num.max(i + 1, std.num.min(2 * al.table.len(), 0x110000)), 0u32)
+        for k in 0..al.table.len() { grown[k] = al.table[k] }
+        al.table = grown
+    }
+    if al.table[i] == 0u32 {
+        al.n += 1
+        al.table[i] = al.n.to_u32()
+    }
+    al.table[i] - 1u32
+}
+
+pub fn Alphabet.ids(mut al: Alphabet, s: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len)
+    for c in s { out.push(al.id(c)) }
+    out
+}
+
+/// Convert strings to code points.
+pub fn Text.from_strs(items: [str]) -> Text {
+    let t = Text.new()
+    for s in items {
+        for c in s.chars() { t.add_char(c) }
+        t.end()
+    }
+    t
+}
+
+/// Convert back to strings. A lone surrogate, which a Blood `str` cannot hold, becomes U+FFFD.
+pub fn Text.to_strs(t: Text) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..t.count() {
+        let s = ""
+        for c in t.line(i) { std.text.push_scalar(mut s, if c >= 0xD800u32 && c <= 0xDFFFu32 { 0xFFFDu32 } else { c }) }
+        out.push(move s)
+    }
+    out
+}

@@ -1,0 +1,448 @@
+namespace blood_difflib
+
+/// Line "numbers" that are not numbers: no line on this side, a wrapped line's continuation, and
+/// the gap between context groups.
+pub const NUM_BLANK: u32 = 0xFFFFFFFFu32
+pub const NUM_WRAP: u32 = 0xFFFFFFFEu32
+pub const NUM_GAP: u32 = 0xFFFFFFFDu32
+
+/// Side-by-side rows: strings `2k` and `2k+1` of `text` are row `k`'s left and right, numbered by
+/// the same positions of `nums`. Changes are marked `\0+ \0- \0^` ... `\1`, as in Python's `_mdiff`.
+pub struct Rows { nums: Vec<u32>, text: Text, changed: Vec<bool> }
+
+priv struct Side { nums: Vec<u32>, text: Text, changed: Vec<bool>, count: u32 }
+
+priv fn Side.new() -> Side { Side { nums: [], text: Text.new(), changed: [], count: 0u32 } }
+
+priv fn Side.blank(mut s: Side) {
+    s.nums.push(NUM_BLANK)
+    s.text.add_ascii("\n")
+    s.text.end()
+    s.changed.push(true)
+}
+
+priv fn Side.number(mut s: Side, changed: bool) {
+    s.count += 1u32
+    s.nums.push(s.count)
+    s.changed.push(changed)
+}
+
+priv fn Side.plain(mut s: Side, line: [u32], changed: bool) {
+    s.number(changed)
+    s.text.push(line[2..line.len])
+}
+
+/// A line that is wholly added or deleted.
+priv fn Side.whole(mut s: Side, line: [u32]) {
+    s.number(true)
+    s.text.add_char(0u32)
+    s.text.add_char(line[0])
+    if line.len == 2 { s.text.add_char(32u32) } else { s.text.add(line[2..line.len]) }
+    s.text.add_char(1u32)
+    s.text.end()
+}
+
+/// A line changed in places, from its `? ` line.
+priv fn Side.partial(mut s: Side, line: [u32], marks: [u32]) {
+    s.number(true)
+    let open: u32 = 0
+    for i in 2..line.len {
+        let c = if i < marks.len { marks[i] } else { 0u32 }
+        let key = if c == 43u32 || c == 45u32 || c == 94u32 { c } else { 0u32 }
+        if key != open {
+            if open != 0u32 { s.text.add_char(1u32) }
+            if key != 0u32 {
+                s.text.add_char(0u32)
+                s.text.add_char(key)
+            }
+            open = key
+        }
+        s.text.add_char(line[i])
+    }
+    if open != 0u32 { s.text.add_char(1u32) }
+    s.text.end()
+}
+
+/// First character of delta line `i`, or `X` past the end.
+priv fn kind(delta: Text, i: u64) -> u32 {
+    if i < delta.count() { delta.line(i)[0] } else { 88u32 }
+}
+
+priv fn settle(mut left: Side, mut right: Side, blanks: i64) {
+    for _i in 0..std.num.max(-blanks, 0).to_u64() { right.blank() }
+    for _i in 0..std.num.max(blanks, 0).to_u64() { left.blank() }
+}
+
+/// `_mdiff`: pair up the lines of an `ndiff` delta. With `context`, keep only changed rows and that
+/// many rows around them.
+pub fn side_by_side(delta: Text, context: Option<u64>) -> Rows {
+    let left = Side.new()
+    let right = Side.new()
+    let p: u64 = 0
+    let owed: i64 = 0
+    let minus: u32 = 45
+    let plus: u32 = 43
+    let quest: u32 = 63
+    while p < delta.count() {
+        let c0 = kind(delta, p)
+        let c1 = kind(delta, p + 1)
+        let c2 = kind(delta, p + 2)
+        let c3 = kind(delta, p + 3)
+        let line = delta.line(p)
+        if c0 == 32u32 {
+            left.plain(line, false)
+            right.plain(line, false)
+            p += 1
+            continue
+        }
+        if c0 == plus {
+            if c1 == minus && c2 == minus || c1 != 32u32 && c1 != minus {
+                owed += 1
+            } else {
+                settle(mut left, mut right, owed + 1)
+                owed = 0
+            }
+            right.whole(line)
+            p += 1
+            continue
+        }
+        if c1 == quest && c2 == plus {
+            left.partial(line, delta.line(p + 1))
+            if c3 == quest {
+                right.partial(delta.line(p + 2), delta.line(p + 3))
+                p += 4
+            } else {
+                right.plain(delta.line(p + 2), true)
+                p += 3
+            }
+            continue
+        }
+        if c1 == plus && c2 == quest {
+            left.plain(line, true)
+            right.partial(delta.line(p + 1), delta.line(p + 2))
+            p += 3
+            continue
+        }
+        let ends_run = c1 == 32u32 || c1 == minus && c2 == plus && c3 != plus || c1 == minus && c2 == quest && c3 == plus
+        if ends_run {
+            settle(mut left, mut right, owed - 1)
+            owed = 0
+        } else {
+            owed -= 1
+        }
+        left.whole(line)
+        p += 1
+    }
+    settle(mut left, mut right, owed)
+    pair_up(left, right, context)
+}
+
+priv fn pair_up(left: Side, right: Side, context: Option<u64>) -> Rows {
+    let out = Rows { nums: [], text: Text.new(), changed: [] }
+    let n = std.num.min(left.nums.len(), right.nums.len())
+    let let_all = context is .None
+    let c: u64 = context ?? 0
+    let done: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let changed = left.changed[i] || right.changed[i]
+        if let_all {
+            out.take(left, right, i, changed)
+            i += 1
+            continue
+        }
+        if !changed {
+            i += 1
+            continue
+        }
+        let from = if i - done > c { i - c } else { done }
+        if from > done { out.gap() }
+        let quiet: u64 = 0
+        let k = from
+        while k < n && (k <= i || quiet < c) {
+            let hit = left.changed[k] || right.changed[k]
+            if k > i { quiet = if hit { 0 } else { quiet + 1 } }
+            out.take(left, right, k, hit)
+            k += 1
+        }
+        i = k
+        done = k
+    }
+    out
+}
+
+priv fn Rows.take(mut r: Rows, left: Side, right: Side, i: u64, changed: bool) {
+    r.nums.push(left.nums[i])
+    r.nums.push(right.nums[i])
+    r.text.push(left.text.line(i))
+    r.text.push(right.text.line(i))
+    r.changed.push(changed)
+}
+
+priv fn Rows.gap(mut r: Rows) {
+    r.nums.push(NUM_GAP)
+    r.nums.push(NUM_GAP)
+    r.text.end()
+    r.text.end()
+    r.changed.push(false)
+}
+
+/// Break a marked line into pieces of `width` visible characters.
+priv fn wrap_line(mut nums: Vec<u32>, mut out: Text, first: u32, line: [u32], width: u64) {
+    let num = first
+    let rest: Vec<u32> = line.to_vec()
+    loop {
+        nums.push(num)
+        let marks: u64 = 0
+        for c in rest { if c == 0u32 { marks += 1 } }
+        let size = rest.len()
+        if num == NUM_BLANK || size <= width || size <= width + 3 * marks {
+            out.push(rest.view_of())
+            return
+        }
+        let i: u64 = 0
+        let n: u64 = 0
+        let mark: u32 = 0
+        while n < width && i < size {
+            if rest[i] == 0u32 {
+                mark = rest[i + 1]
+                i += 2
+            } else {
+                if rest[i] == 1u32 { mark = 0u32 } else { n += 1 }
+                i += 1
+            }
+        }
+        out.add(rest.view_of()[0..i])
+        let next: Vec<u32> = []
+        if mark != 0u32 {
+            out.add_char(1u32)
+            next.push(0u32)
+            next.push(mark)
+        }
+        out.end()
+        for k in i..size { next.push(rest[k]) }
+        rest = next
+        num = NUM_WRAP
+    }
+}
+
+/// Wrap both sides of every row at `width` characters.
+pub fn wrap_rows(rows: Rows, width: u64) -> Rows {
+    assert width > 0
+    let out = Rows { nums: [], text: Text.new(), changed: [] }
+    for k in 0..rows.changed.len() {
+        if rows.nums[2 * k] == NUM_GAP {
+            out.gap()
+            continue
+        }
+        let ln: Vec<u32> = []
+        let rn: Vec<u32> = []
+        let lt = Text.new()
+        let rt = Text.new()
+        wrap_line(mut ln, mut lt, rows.nums[2 * k], rows.text.line(2 * k), width)
+        wrap_line(mut rn, mut rt, rows.nums[2 * k + 1], rows.text.line(2 * k + 1), width)
+        for i in 0..std.num.max(ln.len(), rn.len()) {
+            half(mut out, ln, lt, i)
+            half(mut out, rn, rt, i)
+            out.changed.push(rows.changed[k])
+        }
+    }
+    out
+}
+
+priv fn half(mut out: Rows, nums: Vec<u32>, t: Text, i: u64) {
+    if i < nums.len() {
+        out.nums.push(nums[i])
+        out.text.push(t.line(i))
+    } else {
+        out.nums.push(NUM_BLANK)
+        out.text.add_char(32u32)
+        out.text.end()
+    }
+}
+
+/// Expand tabs as `HtmlDiff` does: spaces a tab made become tabs, and trailing newlines go.
+pub fn expand_tabs(t: Text, tab_size: u64) -> Text {
+    let out = Text.new()
+    let line: Vec<u32> = []
+    for i in 0..t.count() {
+        line.clear()
+        let col: u64 = 0
+        for c in t.line(i) {
+            if c == 9u32 {
+                if tab_size > 0 {
+                    let k = tab_size - col % tab_size
+                    repeat(mut line, 9u32, k)
+                    col += k
+                }
+                continue
+            }
+            line.push(if c == 0u32 { 32u32 } else { c })
+            col = if c == 10u32 || c == 13u32 { 0 } else { col + 1 }
+        }
+        let n = line.len()
+        while n > 0 && line[n - 1] == 10u32 { n -= 1 }
+        out.push(line.view_of()[0..n])
+    }
+    out
+}
+
+/// Names and options for `html_table`. `serial` makes the ids of several tables on a page differ.
+pub struct TableOptions { from_title: Vec<u32> = [], to_title: Vec<u32> = [], context: bool = false, lines: u64 = 5, serial: u64 = 0 }
+
+priv fn cell(mut o: Text, rows: Rows, k: u64, side: u64, serial: u64) {
+    let num = rows.nums[2 * k + side]
+    o.add_ascii(r#"<td class="diff_header""#)
+    if num == NUM_WRAP {
+        o.add_ascii(">>")
+    } else {
+        if num == NUM_BLANK {
+            o.add_ascii(">")
+        } else {
+            o.add_ascii(if side == 0 { r#" id="from"# } else { r#" id="to"# })
+            o.add_u64(serial)
+            o.add_ascii("_")
+            o.add_u64(num.to_u64())
+            o.add_ascii(r#"">"#)
+            o.add_u64(num.to_u64())
+        }
+    }
+    o.add_ascii(r#"</td><td nowrap="nowrap">"#)
+    let s = rows.text.line(2 * k + side)
+    // Spaces are already `&nbsp;` when Python trims the end, so only other whitespace goes.
+    let n = s.len
+    while n > 0 && s[n - 1] != 32u32 && is_space(s[n - 1]) { n -= 1 }
+    for c in s[0..n] {
+        if c == 38u32 { o.add_ascii("&amp;") } else {
+            if c == 62u32 { o.add_ascii("&gt;") } else {
+                if c == 60u32 { o.add_ascii("&lt;") } else {
+                    if c == 32u32 { o.add_ascii("&nbsp;") } else { o.add_char(c) }
+                }
+            }
+        }
+    }
+    o.add_ascii("</td>")
+}
+
+priv fn link(mut o: Text, serial: u64, target: Option<u64>, label: str) {
+    o.add_ascii(r##"<a href="#difflib_chg_to"##)
+    o.add_u64(serial)
+    o.add_ascii("__")
+    if target is .Some(n) { o.add_u64(n) } else { o.add_ascii("top") }
+    o.add_ascii(r#"">"#)
+    o.add_ascii(label)
+    o.add_ascii("</a>")
+}
+
+priv fn title(mut o: Text, s: [u32]) {
+    o.add_ascii(r#"<th class="diff_next"><br /></th><th colspan="2" class="diff_header">"#)
+    o.add(s)
+    o.add_ascii("</th>")
+}
+
+@derive(Copy)
+priv enum Link { Nothing, First, Next { n: u64 }, Top }
+
+priv const NO_ANCHOR: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// The side-by-side HTML table for `rows`, as one string (`HtmlDiff.make_table`).
+pub fn html_table(rows: Rows, opt: TableOptions) -> Text {
+    let n = rows.changed.len()
+    let count = std.num.max(n, 1)
+    let anchor: Vec<u64> = Vec.filled(count, NO_ANCHOR)
+    let links: Vec<Link> = Vec.filled(count, Link.Nothing)
+    let changes: u64 = 0
+    let last: u64 = 0
+    let inside = false
+    for i in 0..n {
+        if rows.changed[i] && !inside {
+            last = i
+            anchor[if i > opt.lines { i - opt.lines } else { 0 }] = changes
+            changes += 1
+            links[i] = .Next { n: changes }
+        }
+        inside = rows.changed[i]
+    }
+    if n == 0 || !rows.changed[0] { links[0] = .First }
+    links[last] = .Top
+    let o = Text.new()
+    o.add_ascii(TABLE_HEAD)
+    o.add_ascii("to")
+    o.add_u64(opt.serial)
+    o.add_ascii("_")
+    o.add_ascii(TABLE_COLS)
+    if opt.from_title.len() > 0 || opt.to_title.len() > 0 {
+        o.add_ascii("<thead><tr>")
+        title(mut o, opt.from_title.view_of())
+        title(mut o, opt.to_title.view_of())
+        o.add_ascii("</tr></thead>")
+    }
+    o.add_ascii(TABLE_BODY)
+    for i in 0..count {
+        if n > 0 && rows.nums[2 * i] == NUM_GAP {
+            if i > 0 { o.add_ascii("        </tbody>        \n        <tbody>\n") }
+            continue
+        }
+        o.add_ascii(r#"            <tr><td class="diff_next""#)
+        if anchor[i] != NO_ANCHOR {
+            o.add_ascii(r#" id="difflib_chg_to"#)
+            o.add_u64(opt.serial)
+            o.add_ascii("__")
+            o.add_u64(anchor[i])
+            o.add_ascii(r#"""#)
+        }
+        o.add_ascii(">")
+        for side in 0..2 {
+            if side == 1 { o.add_ascii(r#"<td class="diff_next">"#) }
+            match links[i] {
+                .Nothing => {}
+                .First => link(mut o, opt.serial, .Some(0), "f")
+                .Next { n: k } => link(mut o, opt.serial, .Some(k), "n")
+                .Top => link(mut o, opt.serial, .None, "t")
+            }
+            o.add_ascii("</td>")
+            if n > 0 {
+                cell(mut o, rows, i, side, opt.serial)
+            } else {
+                o.add_ascii(if opt.context { "<td></td><td>&nbsp;No Differences Found&nbsp;</td>" } else { "<td></td><td>&nbsp;Empty File&nbsp;</td>" })
+            }
+        }
+        o.add_ascii("</tr>\n")
+    }
+    o.add_ascii(TABLE_END)
+    colour(o)
+}
+
+/// Turn change marks into spans and leftover tabs into spaces.
+priv fn colour(t: Text) -> Text {
+    let o = Text.new()
+    let s = t.chars.view_of()
+    let i: u64 = 0
+    while i < s.len {
+        let c = s[i]
+        let next = if c == 0u32 && i + 1 < s.len { s[i + 1] } else { 0u32 }
+        if next == 43u32 || next == 45u32 || next == 94u32 {
+            o.add_ascii(r#"<span class="diff_"#)
+            o.add_ascii(if next == 43u32 { "add" } else { if next == 45u32 { "sub" } else { "chg" } })
+            o.add_ascii(r#"">"#)
+            i += 2
+            continue
+        }
+        if c == 1u32 { o.add_ascii("</span>") } else { if c == 9u32 { o.add_ascii("&nbsp;") } else { o.add_char(c) } }
+        i += 1
+    }
+    o.end()
+    o
+}
+
+/// A whole HTML page around a table (`HtmlDiff.make_file`), as one string.
+pub fn html_page(table: [u32], charset: [u32]) -> Text {
+    let o = Text.new()
+    o.add_ascii(FILE_HEAD)
+    o.add(charset)
+    o.add_ascii(FILE_STYLES)
+    o.add(table)
+    o.add_ascii(FILE_LEGEND)
+    o.end()
+    o
+}

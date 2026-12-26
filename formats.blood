@@ -1,0 +1,140 @@
+namespace blood_difflib
+
+/// What the `unified_diff` and `context_diff` headers say.
+pub struct FileNames { from: str, to: str, from_date: str = "", to_date: str = "", line_end: str = "\n" }
+
+/// Header strings in the order the diffs read them: from, to, from date, to date, line ending.
+pub fn header(f: FileNames) -> Text {
+    let t = Text.new()
+    for c in f.from.chars() { t.add_char(c) }
+    t.end()
+    for c in f.to.chars() { t.add_char(c) }
+    t.end()
+    for c in f.from_date.chars() { t.add_char(c) }
+    t.end()
+    for c in f.to_date.chars() { t.add_char(c) }
+    t.end()
+    for c in f.line_end.chars() { t.add_char(c) }
+    t.end()
+    t
+}
+
+priv fn line_groups(a: Text, b: Text, n: u64) -> Groups {
+    let ids = intern_lines(a, b)
+    let m = Matcher.new(Vec.filled(ids.n, false))
+    m.set_b(ids.b.view_of(), true)
+    grouped(m.opcodes(ids.a.view_of()), n)
+}
+
+priv fn file_line(mut out: Text, mark: str, head: Text, side: u64) {
+    out.add_ascii(mark)
+    out.add(head.line(side))
+    if head.line(side + 2).len > 0 {
+        out.add_char(9u32)
+        out.add(head.line(side + 2))
+    }
+    out.push(head.line(4))
+}
+
+priv fn prefixed(mut out: Text, mark: str, t: Text, from: u64, to: u64) {
+    for i in from..to {
+        out.add_ascii(mark)
+        out.push(t.line(i))
+    }
+}
+
+priv fn unified_range(mut out: Text, from: u64, to: u64) {
+    let len = to - from
+    out.add_u64(if len == 0 { from } else { from + 1 })
+    if len != 1 {
+        out.add_ascii(",")
+        out.add_u64(len)
+    }
+}
+
+priv fn context_range(mut out: Text, from: u64, to: u64) {
+    let len = to - from
+    out.add_u64(if len == 0 { from } else { from + 1 })
+    if len > 1 {
+        out.add_ascii(",")
+        out.add_u64(to)
+    }
+}
+
+/// Lines of a unified diff with `n` lines of context; none when `a` and `b` are equal.
+pub fn unified_diff(a: Text, b: Text, head: Text, n: u64) -> Text {
+    let out = Text.new()
+    let g = line_groups(a, b, n)
+    let from: u64 = 0
+    for to in g.ends {
+        if from == 0 {
+            file_line(mut out, "--- ", head, 0)
+            file_line(mut out, "+++ ", head, 1)
+        }
+        out.add_ascii("@@ -")
+        unified_range(mut out, g.ops[from].a1, g.ops[to - 1].a2)
+        out.add_ascii(" +")
+        unified_range(mut out, g.ops[from].b1, g.ops[to - 1].b2)
+        out.add_ascii(" @@")
+        out.push(head.line(4))
+        for k in from..to {
+            let op = g.ops[k]
+            if op.tag == Tag.Equal {
+                prefixed(mut out, " ", a, op.a1, op.a2)
+            } else {
+                prefixed(mut out, "-", a, op.a1, op.a2)
+                prefixed(mut out, "+", b, op.b1, op.b2)
+            }
+        }
+        from = to
+    }
+    out
+}
+
+priv fn context_mark(tag: Tag) -> str {
+    match tag { .Insert => "+ ", .Delete => "- ", .Replace => "! ", .Equal => "  " }
+}
+
+/// Lines of a context diff with `n` lines of context; none when `a` and `b` are equal.
+pub fn context_diff(a: Text, b: Text, head: Text, n: u64) -> Text {
+    let out = Text.new()
+    let g = line_groups(a, b, n)
+    let from: u64 = 0
+    for to in g.ends {
+        if from == 0 {
+            file_line(mut out, "*** ", head, 0)
+            file_line(mut out, "--- ", head, 1)
+        }
+        let removes = false
+        let adds = false
+        for k in from..to {
+            let tag = g.ops[k].tag
+            if tag == Tag.Replace || tag == Tag.Delete { removes = true }
+            if tag == Tag.Replace || tag == Tag.Insert { adds = true }
+        }
+        out.add_ascii("***************")
+        out.push(head.line(4))
+        out.add_ascii("*** ")
+        context_range(mut out, g.ops[from].a1, g.ops[to - 1].a2)
+        out.add_ascii(" ****")
+        out.push(head.line(4))
+        if removes {
+            for k in from..to {
+                let op = g.ops[k]
+                if op.tag != Tag.Insert { prefixed(mut out, context_mark(op.tag), a, op.a1, op.a2) }
+            }
+        }
+        out.add_ascii("--- ")
+        context_range(mut out, g.ops[from].b1, g.ops[to - 1].b2)
+        out.add_ascii(" ----")
+        out.push(head.line(4))
+        if adds {
+            for k in from..to {
+                let op = g.ops[k]
+                if op.tag != Tag.Delete { prefixed(mut out, context_mark(op.tag), b, op.b1, op.b2) }
+            }
+        }
+        from = to
+    }
+    out
+}
