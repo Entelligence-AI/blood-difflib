@@ -6,14 +6,16 @@ Python's [`difflib`](https://docs.python.org/3/library/difflib.html), ported to
 It covers the whole module: `SequenceMatcher`, `get_close_matches`, `unified_diff`, `context_diff`,
 `diff_bytes`, `ndiff`, `Differ`, `restore`, `HtmlDiff` and the junk helpers. Results match CPython 3.13.
 
-**Experimental.** Blood is pre-alpha. This was built and tested with Blood 0.0.23 and Python 3.13 on
+**Experimental.** Blood is pre-alpha. This was built and tested with Blood 0.0.25 and Python 3.13 on
 Linux x86-64 only.
 
 ## Use it from Python
 
-You need Blood 0.0.23 and Clang 16 or newer.
+You need [Blood](https://github.com/anomalyco/blood) and Clang 16 or newer. `package.blood` pins Blood
+0.0.25, and the first command installs that version.
 
 ```sh
+blood toolchain install 0.0.25
 ./build.sh    # writes python/libblood_difflib.so
 ```
 
@@ -37,6 +39,9 @@ let lines = unified_diff(a, b, header(FileNames { from: "a", to: "b" }), 3).to_s
 
 These names live in the `blood_difflib` namespace; from another package, write `blood_difflib.Text` and so on.
 
+If you copy this package into a Blood workspace, delete the `toolchain` line from its `package.blood`.
+Blood allows that line only in `workspace.blood` there.
+
 ## Differences from CPython
 
 - `n` and `numlines` below 0, a negative `wrapcolumn`, and `find_longest_match` ranges outside the
@@ -50,7 +55,8 @@ These names live in the `blood_difflib` namespace; from another package, write `
 
 ## Speed
 
-Median milliseconds from `bench/bench.py` on a 2,335-line Python file (4-core x86-64 VM, Python 3.13).
+Median milliseconds from `bench/bench.py` on a 2,335-line Python file (4-core x86-64 VM, Python 3.13,
+Blood 0.0.23). Blood 0.0.25 runs these tasks at about the same speed.
 [`cydifflib`](https://pypi.org/project/cydifflib/) is an existing C-based version.
 
 | Task | difflib | cydifflib | blood | Against difflib |

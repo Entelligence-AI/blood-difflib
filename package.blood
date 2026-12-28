@@ -2,4 +2,5 @@ Package {
     name: "blood_difflib"
     version: "0.1.0"
     ffi: Ffi { symbols: ["bdl_*"] }
+    toolchain: "0.0.25"
 }
